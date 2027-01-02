@@ -21,7 +21,10 @@ subprocess that builds its reference with v0, and workspace alignment.
 Leave the variable unset for the full regression suite.
 """
 
+import builtins
 import importlib
+import importlib.util
+import inspect
 import math
 import os
 import subprocess
@@ -40,6 +43,7 @@ from tests.sparse_flash_attention_utils import (
     MODES,
     contract_cpu_reference,
     cpu_reference,
+    hygon_sparse_fwd_reference,
     load_vllm_sfa,
     make_contract_inputs,
     make_glm_inputs,
@@ -48,7 +52,19 @@ from tests.sparse_flash_attention_utils import (
 )
 
 _IS_ASCEND = flaggems_vllm.vendor_name == "ascend" and hasattr(torch, "npu")
-pytestmark = pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU")
+_IS_HYGON = (
+    flaggems_vllm.vendor_name == "hygon"
+    and torch.cuda.is_available()
+    and torch.version.hip is not None
+)
+_ASCEND_ONLY = pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU")
+_HYGON_ONLY = pytest.mark.skipif(not _IS_HYGON, reason="requires a Hygon DCU")
+# The two vendors keep separate tests; the module-level skip only selects them.
+# Operator markers stay on the cases and functions (_matrix_case below), never on
+# the module, so the optest and the extended regression selectors stay disjoint.
+pytestmark = pytest.mark.skipif(
+    not (_IS_ASCEND or _IS_HYGON), reason="requires an Ascend NPU or a Hygon DCU"
+)
 _V1_ONLY = os.environ.get("GET_FLAGGEMS_VERSION") == "v1"
 _SKIP_V0 = pytest.mark.skipif(_V1_ONLY, reason="explicit v0 excluded from a v1 run")
 
@@ -64,9 +80,24 @@ def _contract_case(*, core=False, **config):
     return _matrix_case(config, core=core)
 
 
+try:
+    import flash_mla.flash_mla_interface as _DAS_FLASHMLA
+
+    _HAS_DAS_FLASHMLA = True
+except ImportError:
+    _DAS_FLASHMLA = None
+    _HAS_DAS_FLASHMLA = False
+
+
 def _ascend_module():
-    return importlib.import_module(
+    return importlib.import_module(  # noqa: flaggems_vllm_dispatch
         "flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention"
+    )
+
+
+def _hygon_native_module():
+    return importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._hygon.ops.flashmla_sparse"
     )
 
 
@@ -79,6 +110,11 @@ def _has_tle_pipeline():
     return True
 
 
+# check_operator_markers.py and flagos-optest inspect function-level decorators.
+# optest budgets the whole operator process, including cold compilation of the
+# layout, block size, dtype and split specializations below.
+@pytest.mark.op_timeout(5400)
+@_ASCEND_ONLY
 @pytest.mark.sparse_flash_attention
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("mode", MODES)
@@ -111,6 +147,7 @@ def test_sparse_flash_attention_accuracy(case, mode):
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 @pytest.mark.parametrize("batch", [1, 3, 8, 25])
 @torch.inference_mode()
 def test_sparse_flash_attention_mutated_inputs_and_workspace_reuse(batch):
@@ -132,6 +169,7 @@ def test_sparse_flash_attention_mutated_inputs_and_workspace_reuse(batch):
 
 # One large-offset gather is enough for optest. Exercise both head counts
 # and the pipeline's 64-bit addressing in the extended matrix.
+@_ASCEND_ONLY
 @pytest.mark.parametrize(
     "heads,batch",
     [
@@ -175,6 +213,7 @@ def test_sparse_flash_attention_large_physical_offset(batch, heads):
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 @pytest.mark.parametrize("scale", [0.0, -0.25, 0.125])
 @torch.inference_mode()
 def test_sparse_flash_attention_scale(scale):
@@ -191,6 +230,7 @@ def test_sparse_flash_attention_scale(scale):
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 def test_sparse_flash_attention_empty():
     inputs = make_inputs((1, 2560, 2560), "random", flaggems_vllm.device)
     for name in ("query", "query_rope", "sparse_indices", "block_table"):
@@ -200,6 +240,7 @@ def test_sparse_flash_attention_empty():
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 @pytest.mark.parametrize(
     "kind",
     [
@@ -260,6 +301,7 @@ def test_sparse_flash_attention_unsupported(kind):
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 @pytest.mark.parametrize(
     "properties,expected",
     [
@@ -285,6 +327,7 @@ def test_sparse_flash_attention_core_query(monkeypatch, properties, expected):
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 def test_sparse_flash_attention_core_query_failure(monkeypatch):
     def unavailable(device):
         raise RuntimeError("unavailable")
@@ -295,6 +338,7 @@ def test_sparse_flash_attention_core_query_failure(monkeypatch):
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 @pytest.mark.parametrize(
     "version,error,pattern",
     [
@@ -310,6 +354,7 @@ def test_sparse_flash_attention_rejects_version(monkeypatch, version, error, pat
 
 
 @pytest.mark.sfa_regression
+@_ASCEND_ONLY
 @torch.inference_mode()
 def test_sparse_flash_attention_switches_version_and_v0_isolation(monkeypatch):
     sfa = _ascend_module()
@@ -359,6 +404,7 @@ def test_sparse_flash_attention_switches_version_and_v0_isolation(monkeypatch):
 
 @pytest.mark.sfa_regression
 @_SKIP_V0
+@_ASCEND_ONLY
 def test_sparse_flash_attention_missing_pipeline_dependencies():
     # Remove PIPE before package registration. A v0 call must not import the
     # pipeline, and an implicit v1 must fall back even on the first import.
@@ -417,6 +463,7 @@ def test_sparse_flash_attention_missing_pipeline_dependencies():
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 def test_sparse_flash_attention_does_not_hide_kernel_errors(monkeypatch):
     def broken():
         raise RuntimeError("unexpected initialization error")
@@ -538,6 +585,7 @@ CONTRACT_CASES = (
 )
 
 
+@_ASCEND_ONLY
 @pytest.mark.parametrize("config", CONTRACT_CASES)
 @torch.inference_mode()
 def test_sparse_flash_attention_vllm_contract(config):
@@ -546,6 +594,7 @@ def test_sparse_flash_attention_vllm_contract(config):
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 def test_sparse_flash_attention_signature_matches_vllm():
     import inspect
 
@@ -562,6 +611,7 @@ def test_sparse_flash_attention_signature_matches_vllm():
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 @pytest.mark.parametrize("batch", [1, 4, 8, 16, 25])
 @torch.inference_mode()
 def test_sparse_flash_attention_runtime_path_changes(batch):
@@ -614,6 +664,7 @@ _STRIDED_FIELDS = (
 
 # Only the KV strides specialize the gather kernel. Sweep those layouts in
 # regression and keep the other views in optest alongside the slice cases.
+@_ASCEND_ONLY
 @pytest.mark.parametrize(
     "layout,field",
     [
@@ -657,6 +708,7 @@ def test_sparse_flash_attention_strided(field, layout):
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 @torch.inference_mode()
 def test_sparse_flash_attention_large_strided_copy():
     # Exercise a layout copy larger than a single grid of 1024-element tiles.
@@ -670,6 +722,7 @@ def test_sparse_flash_attention_large_strided_copy():
 
 
 @pytest.mark.sfa_regression
+@_ASCEND_ONLY
 @pytest.mark.parametrize("axis_pair", [(0, 0), (1, 1), (0, 1), (0, None)])
 @torch.inference_mode()
 def test_sparse_flash_attention_strided_native_rows(axis_pair):
@@ -699,6 +752,7 @@ def test_sparse_flash_attention_strided_native_rows(axis_pair):
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @torch.inference_mode()
 def test_sparse_flash_attention_long_selection_updates(dtype):
@@ -722,6 +776,7 @@ def test_sparse_flash_attention_long_selection_updates(dtype):
 # The GLM benchmark checks these same outputs before timing. Keep the
 # standalone shape, dtype and device checks available for accuracy-only runs.
 @pytest.mark.sfa_regression
+@_ASCEND_ONLY
 @pytest.mark.glm
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize("phase", GLM_PHASES)
@@ -838,6 +893,8 @@ GLM_CONTRACT_CASES = [
 ]
 
 
+@pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 @pytest.mark.glm
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize(
@@ -868,6 +925,7 @@ _GLM_UPDATE_DTYPES = [
 ]
 
 
+@_ASCEND_ONLY
 @pytest.mark.glm
 @pytest.mark.parametrize("dtype", _GLM_UPDATE_DTYPES)
 @pytest.mark.parametrize("qlens", [(8, 9), (22, 23)], ids=["t17", "t45"])
@@ -927,6 +985,7 @@ def test_sparse_flash_attention_glm_large_query_updates(dtype, qlens):
     _assert_sfa_contract(inputs)
 
 
+@_ASCEND_ONLY
 @pytest.mark.glm
 @pytest.mark.parametrize("dtype", _GLM_UPDATE_DTYPES)
 @pytest.mark.parametrize("tokens", [1, 4])
@@ -981,6 +1040,7 @@ def test_sparse_flash_attention_glm_selection_tail(monkeypatch, dtype, tokens):
 
 @pytest.mark.sfa_regression
 @pytest.mark.parametrize("version", [pytest.param("v0", marks=_SKIP_V0), "v1"])
+@_ASCEND_ONLY
 @pytest.mark.parametrize(
     "sparse_block_size,num_sparse_blocks,page_size",
     [(64, 1, 64), (64, 3, 64), (128, 1, 128), (128, 3, 128)],
@@ -1027,6 +1087,7 @@ def test_sparse_flash_attention_single_block_entry_gather(
 @pytest.mark.skipif(
     _V1_ONLY, reason="check workspace alignment in the full regression suite"
 )
+@_ASCEND_ONLY
 @pytest.mark.parametrize("version", ["v0", "v1"])
 @pytest.mark.parametrize("tokens", [15, 16, 17])
 @torch.inference_mode()
@@ -1088,6 +1149,7 @@ def test_sparse_flash_attention_workspace_alignment(monkeypatch, version, tokens
 
 
 @pytest.mark.sfa_regression
+@_ASCEND_ONLY
 @pytest.mark.parametrize("layout", ["BSND", "TND"])
 @torch.inference_mode()
 def test_sparse_flash_attention_bounds_nonpaged_lengths(layout):
@@ -1123,6 +1185,7 @@ def test_sparse_flash_attention_bounds_nonpaged_lengths(layout):
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 @pytest.mark.parametrize(
     "tokens,splits",
     [(2, None), (3, 4), (5, 4), (8, 1), (64, 1)],
@@ -1145,6 +1208,7 @@ def test_sparse_flash_attention_small_head_plan(tokens, splits):
 
 @pytest.mark.sparse_flash_attention
 @pytest.mark.parametrize("tokens", [5, 8])
+@_ASCEND_ONLY
 @torch.inference_mode()
 def test_sparse_flash_attention_small_head_split(tokens):
     inputs = make_contract_inputs(
@@ -1162,6 +1226,7 @@ def test_sparse_flash_attention_small_head_split(tokens):
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 @pytest.mark.parametrize("remainder", [1, 2, 3, 4, 5])
 def test_sparse_flash_attention_tail_budget(remainder):
     sfa = _ascend_module()
@@ -1188,6 +1253,7 @@ def test_sparse_flash_attention_tail_budget(remainder):
 
 @pytest.mark.sparse_flash_attention
 @pytest.mark.parametrize("second_index", [2, -1])
+@_ASCEND_ONLY
 @torch.inference_mode()
 def test_sparse_flash_attention_causal_prefix(second_index):
     # Position one can see exactly two entries. Filtering first and then
@@ -1213,6 +1279,7 @@ def test_sparse_flash_attention_causal_prefix(second_index):
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 @torch.inference_mode()
 def test_sparse_flash_attention_nope():
     inputs = make_contract_inputs(
@@ -1244,6 +1311,7 @@ def test_sparse_flash_attention_nope():
 
 @pytest.mark.sparse_flash_attention
 @pytest.mark.parametrize("tokens,rows", [(4, 2048), (21, 2048), (16, 4096)])
+@_ASCEND_ONLY
 @torch.inference_mode()
 def test_sparse_flash_attention_tile_masks(tokens, rows):
     # Cover split and cross-query launches, plus multi-chunk preparation.
@@ -1279,6 +1347,7 @@ def test_sparse_flash_attention_tile_masks(tokens, rows):
 
 
 @pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
 @pytest.mark.parametrize("rows,boundary", [(128, 64), (2048, 512)])
 @torch.inference_mode()
 def test_sparse_flash_attention_prefix_boundaries(rows, boundary):
@@ -1308,3 +1377,607 @@ def test_sparse_flash_attention_prefix_boundaries(rows, boundary):
         torch.testing.assert_close(
             result.float().cpu(), reference, atol=0.01, rtol=0.01
         )
+
+
+@pytest.mark.sparse_flash_attention
+@_ASCEND_ONLY
+@pytest.mark.parametrize(
+    "tokens,heads,blocks,block_size,expect_sort,expect_inline",
+    [
+        (16, 128, 2048, 1, False, False),
+        (40, 128, 2048, 1, False, False),
+        (41, 128, 2048, 1, True, False),
+        (16, 16, 3, 64, False, False),
+        (16, 16, 1, 64, False, True),
+    ],
+)
+def test_sparse_flash_attention_pipeline_plan_heuristics(
+    tokens, heads, blocks, block_size, expect_sort, expect_inline
+):
+    ctx = SimpleNamespace(
+        num_query_tokens=tokens,
+        num_query_heads=heads,
+        num_sparse_blocks=blocks,
+        sparse_block_size=block_size,
+    )
+    plan = _ascend_module()._plan_pipeline(ctx, 20, True, None, 48000)
+    assert plan is not None
+    assert plan.allow_exact_sort is expect_sort
+    assert plan.inline_prep is expect_inline
+
+
+# ============================================================================
+# Hygon DCU tests (sparse_flash_attention + flash_mla_sparse_fwd)
+# ============================================================================
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@_HYGON_ONLY
+def test_hygon_flash_mla_sparse_version_contract_and_v0_tle_isolation(monkeypatch):
+    device = flaggems_vllm.device
+    q = torch.randn(4, 64, 576, device=device, dtype=torch.bfloat16) * 0.1
+    kv = torch.randn(256, 1, 576, device=device, dtype=torch.bfloat16) * 0.1
+    idx = torch.randint(0, 256, (4, 1, 128), device=device, dtype=torch.int32)
+
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", "v2")
+    with pytest.raises(NotImplementedError):
+        flaggems_vllm.flash_mla_sparse_fwd(q, kv, idx, 576**-0.5)
+
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", "invalid")
+    with pytest.raises(ValueError):
+        flaggems_vllm.flash_mla_sparse_fwd(q, kv, idx, 576**-0.5)
+
+    # Verify Hygon sparse MLA never imports triton.experimental.tle in v0,
+    # and does import it in v1.
+    real_import = builtins.__import__
+    imported = []
+
+    def guarded(name, globals=None, *args, **kwargs):
+        caller = (globals or {}).get("__name__", "")
+        if name.startswith("triton.experimental.tle") and caller.startswith(
+            "flaggems_vllm"
+        ):
+            imported.append(name)
+        return real_import(name, globals, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded)
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", "v0")
+    flaggems_vllm.flash_mla_sparse_fwd(q, kv, idx, 576**-0.5)
+    torch.cuda.synchronize()
+    assert imported == [], f"v0 unexpectedly imported TLE: {imported}"
+
+    imported.clear()
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", "v1")
+    flaggems_vllm.flash_mla_sparse_fwd(q, kv, idx, 576**-0.5)
+    torch.cuda.synchronize()
+    assert imported, "v1 did not import triton.experimental.tle"
+
+
+@pytest.mark.sparse_flash_attention
+@pytest.mark.flash_mla_sparse_fwd
+@_HYGON_ONLY
+@torch.inference_mode()
+def test_hygon_sfa_exports_isolated_and_signature_parity():
+    hygon_ops = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._hygon.ops"
+    )
+    generic_sparse = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.ops.flashmla_sparse"
+    )
+    hygon_sparse_fwd = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._hygon.ops.flashmla_sparse"
+    )
+    hygon_sfa = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._hygon.ops.sparse_flash_attention"
+    )
+
+    assert hygon_sfa.__all__ == ["sparse_flash_attention"]
+    assert hygon_sparse_fwd.__all__ == ["flash_mla_sparse_fwd"]
+    assert flaggems_vllm.flash_mla_sparse_fwd is hygon_sparse_fwd.flash_mla_sparse_fwd
+    # Ensure no duplicate flash_mla_sparse_fwd.py module collides with #1455.
+    assert (
+        importlib.util.find_spec(  # noqa: flaggems_vllm_dispatch
+            "flaggems_vllm.runtime.backend._hygon.ops.flash_mla_sparse_fwd"
+        )
+        is None
+    )
+    for forbidden in (
+        "FlashMLASchedMeta",
+        "get_mla_metadata",
+        "is_flashmla_dense_supported",
+        "is_flashmla_sparse_supported",
+        "compute_global_topk_indices_and_lens",
+        "triton_convert_req_index_to_global_index",
+    ):
+        assert (
+            forbidden not in hygon_ops.__all__
+        ), f"{forbidden} must not be exported from _hygon/ops/__init__.py"
+
+    assert inspect.signature(flaggems_vllm.flash_mla_sparse_fwd) == inspect.signature(
+        generic_sparse.flash_mla_sparse_fwd
+    )
+    if _HAS_DAS_FLASHMLA:
+        assert list(
+            inspect.signature(flaggems_vllm.flash_mla_sparse_fwd).parameters
+        ) == list(inspect.signature(_DAS_FLASHMLA.flash_mla_sparse_fwd).parameters)
+
+
+@pytest.mark.sparse_flash_attention
+@pytest.mark.op_timeout(5400)
+@_HYGON_ONLY
+@pytest.mark.parametrize("version", ["v0", "v1"])
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(
+            dict(
+                dtype=torch.bfloat16,
+                heads=16,
+                num_sparse_blocks=256,
+                page_size=64,
+                sparse_block=1,
+                query_layout="TND",
+                kv_layout="PA_BSND",
+                qlens=(2, 3),
+                klens=(512, 576),
+                mode=3,
+                return_softmax_stats=True,
+            ),
+            id="tnd_pa_bsnd_bf16_sbs1_ps64_causal",
+        ),
+        pytest.param(
+            dict(
+                dtype=torch.float16,
+                heads=32,
+                num_sparse_blocks=128,
+                sparse_block=1,
+                query_layout="BSND",
+                kv_layout="BSND",
+                qlens=(2, 2),
+                klens=(256, 256),
+                mode=0,
+                return_softmax_stats=True,
+                omitted_lengths=True,
+            ),
+            id="bsnd_bsnd_fp16_sbs1_noncausal",
+        ),
+        pytest.param(
+            dict(
+                dtype=torch.bfloat16,
+                heads=16,
+                num_sparse_blocks=32,
+                page_size=64,
+                sparse_block=4,
+                query_layout="TND",
+                kv_layout="PA_BSND",
+                qlens=(2, 3),
+                klens=(211, 173),
+                mode=3,
+                return_softmax_stats=True,
+            ),
+            id="tnd_pa_bsnd_bf16_sbs4_ps64_causal",
+        ),
+        pytest.param(
+            dict(
+                dtype=torch.float16,
+                heads=64,
+                num_sparse_blocks=16,
+                page_size=128,
+                sparse_block=16,
+                query_layout="TND",
+                kv_layout="PA_BSND",
+                qlens=(1, 4),
+                klens=(300, 260),
+                mode=3,
+                return_softmax_stats=True,
+            ),
+            id="tnd_pa_bsnd_fp16_sbs16_ps128_causal",
+        ),
+        pytest.param(
+            dict(
+                dtype=torch.bfloat16,
+                heads=32,
+                num_sparse_blocks=16,
+                page_size=96,
+                sparse_block=16,
+                query_layout="TND",
+                kv_layout="PA_BSND",
+                qlens=(2, 2),
+                klens=(220, 250),
+                mode=3,
+                return_softmax_stats=True,
+            ),
+            id="tnd_pa_bsnd_bf16_sbs16_nonpow2_ps96",
+        ),
+        pytest.param(
+            dict(
+                dtype=torch.bfloat16,
+                heads=16,
+                num_sparse_blocks=64,
+                page_size=48,
+                sparse_block=1,
+                query_layout="TND",
+                kv_layout="PA_BSND",
+                qlens=(3, 2),
+                klens=(180, 140),
+                mode=0,
+                return_softmax_stats=True,
+            ),
+            id="tnd_pa_bsnd_bf16_sbs1_nonpow2_ps48",
+        ),
+        pytest.param(
+            dict(
+                dtype=torch.bfloat16,
+                heads=16,
+                num_sparse_blocks=64,
+                sparse_block=1,
+                query_layout="TND",
+                kv_layout="TND",
+                qlens=(2, 3),
+                klens=(190, 160),
+                mode=3,
+                return_softmax_stats=True,
+            ),
+            id="tnd_tnd_bf16_sbs1_causal",
+        ),
+        pytest.param(
+            dict(
+                dtype=torch.float16,
+                heads=32,
+                num_sparse_blocks=16,
+                sparse_block=8,
+                query_layout="TND",
+                kv_layout="TND",
+                qlens=(2, 1),
+                klens=(160, 120),
+                mode=0,
+                return_softmax_stats=True,
+            ),
+            id="tnd_tnd_fp16_sbs8_noncausal",
+        ),
+        pytest.param(
+            dict(
+                dtype=torch.bfloat16,
+                heads=16,
+                num_sparse_blocks=16,
+                sparse_block=4,
+                query_layout="BSND",
+                kv_layout="BSND",
+                qlens=(2, 2),
+                klens=(180, 160),
+                mode=3,
+                return_softmax_stats=True,
+            ),
+            id="bsnd_bsnd_bf16_sbs4_causal",
+        ),
+        pytest.param(
+            dict(
+                dtype=torch.bfloat16,
+                heads=16,
+                num_sparse_blocks=16,
+                page_size=64,
+                sparse_block=1,
+                query_layout="TND",
+                kv_layout="PA_BSND",
+                qlens=(2, 2),
+                klens=(128, 128),
+                mode=3,
+                return_softmax_stats=False,
+                all_padding=True,
+            ),
+            id="tnd_pa_bsnd_all_padding",
+        ),
+    ],
+)
+@torch.inference_mode()
+def test_hygon_sfa_contract_accuracy(monkeypatch, version, config):
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
+    inputs = make_contract_inputs(flaggems_vllm.device, **config)
+    inputs["scale_value"] = 1.0 / math.sqrt(576)
+    actual = flaggems_vllm.sparse_flash_attention(**inputs)
+    expected = contract_cpu_reference(inputs)
+    assert isinstance(actual, tuple) and len(actual) == 3
+    if config.get("return_softmax_stats"):
+        for tensor, ref in zip(actual, expected):
+            torch.testing.assert_close(
+                tensor.float().cpu(), ref, atol=0.01, rtol=0.01, equal_nan=False
+            )
+    else:
+        torch.testing.assert_close(
+            actual[0].float().cpu(), expected[0], atol=0.01, rtol=0.01, equal_nan=False
+        )
+        assert actual[1].numel() == 0 and actual[2].numel() == 0
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.op_timeout(5400)
+@_HYGON_ONLY
+@pytest.mark.parametrize("version", ["v0", "v1"])
+@pytest.mark.parametrize(
+    "s_q,h_q,d_qk,s_kv,topk,dtype,sink,tlen",
+    [
+        (0, 64, 576, 128, 128, torch.bfloat16, False, False),
+        (1, 64, 576, 4096, 2048, torch.bfloat16, False, False),
+        (4, 64, 576, 4096, 2048, torch.bfloat16, False, False),
+        (8, 128, 576, 4096, 2048, torch.bfloat16, True, True),
+        (9, 64, 512, 2048, 640, torch.bfloat16, True, True),
+        (4, 64, 512, 9000, 8320, torch.bfloat16, True, False),
+        (65, 64, 576, 4096, 2048, torch.bfloat16, False, False),
+        (17, 32, 576, 1024, 300, torch.bfloat16, True, True),
+        (17, 96, 512, 1024, 256, torch.bfloat16, True, True),
+        (5, 16, 576, 512, 128, torch.bfloat16, True, False),
+        (5, 8, 512, 512, 100, torch.bfloat16, False, True),
+        (7, 64, 576, 2048, 512, torch.float16, True, True),
+        (7, 64, 512, 2048, 512, torch.float16, False, False),
+        (4, 64, 576, 128, 17, torch.bfloat16, False, False),
+    ],
+)
+@torch.inference_mode()
+def test_hygon_sfa_sparse_fwd_matrix(
+    monkeypatch, version, s_q, h_q, d_qk, s_kv, topk, dtype, sink, tlen
+):
+    device = flaggems_vllm.device
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
+    torch.manual_seed(100 + s_q + h_q + d_qk + topk)
+    q = torch.randn(s_q, h_q, d_qk, device=device, dtype=dtype) * 0.1
+    kv = torch.randn(s_kv, 1, d_qk, device=device, dtype=dtype) * 0.1
+    indices = torch.randint(0, s_kv, (s_q, 1, topk), device=device, dtype=torch.int32)
+    if s_q >= 2 and topk >= 4:
+        indices[0, 0, :] = -1
+        indices[1, 0, 0] = -2147483648
+        indices[1, 0, 1] = s_kv
+        indices[1, 0, 2] = 2147483647
+    attn_sink = None
+    if sink:
+        attn_sink = torch.randn(h_q, device=device, dtype=torch.float32)
+        if h_q >= 2:
+            attn_sink[0] = float("inf")
+            attn_sink[1] = float("-inf")
+    topk_length = None
+    if tlen:
+        topk_length = torch.randint(
+            0, topk + 1, (s_q,), device=device, dtype=torch.int32
+        )
+        if s_q >= 1:
+            topk_length[0] = 0
+    sm_scale = d_qk**-0.5
+
+    out, ml, lse = flaggems_vllm.flash_mla_sparse_fwd(
+        q, kv, indices, sm_scale, 512, attn_sink, topk_length
+    )
+    ref_o, ref_ml, ref_lse = hygon_sparse_fwd_reference(
+        q, kv, indices, sm_scale, 512, attn_sink, topk_length
+    )
+    assert out.shape == (s_q, h_q, 512) and out.dtype == dtype
+    assert ml.shape == (s_q, h_q) and ml.dtype == torch.float32
+    assert lse.shape == (s_q, h_q) and lse.dtype == torch.float32
+    if s_q > 0:
+        torch.testing.assert_close(out, ref_o, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(ml, ref_ml, atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+        if (
+            _HAS_DAS_FLASHMLA
+            and dtype == torch.bfloat16
+            and h_q in (16, 64, 128)
+            and topk >= 64
+            and topk % 64 == 0
+        ):
+            # Pass a cloned indices buffer because FlashMLA-das may sort
+            # indices in place on gfx936. Compare out and lse against
+            # FlashMLA-das (its small-batch d_qk=576 split-KV kernel leaves
+            # the 2nd return tensor uninitialized while out/lse are exact;
+            # max_logits is verified against hygon_sparse_fwd_reference above).
+            das_o, _, das_lse = _DAS_FLASHMLA.flash_mla_sparse_fwd(
+                q, kv, indices.clone(), sm_scale, 512, attn_sink, topk_length
+            )
+            torch.testing.assert_close(out, das_o, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(lse, das_lse, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@_HYGON_ONLY
+@pytest.mark.parametrize("version", ["v0", "v1"])
+@torch.inference_mode()
+def test_hygon_sfa_sparse_fwd_over_2gib_kv(monkeypatch, version):
+    device = flaggems_vllm.device
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
+    torch.manual_seed(777)
+    s_kv = 2_100_000  # 2.1M * 576 * 2B = 2.42 GiB (> 2 GiB)
+    q = torch.randn(4, 64, 576, device=device, dtype=torch.bfloat16) * 0.1
+    kv = torch.empty((s_kv, 1, 576), device=device, dtype=torch.bfloat16)
+    kv[:256].normal_(0, 0.1)
+    kv[-256:].normal_(0, 0.1)
+    indices = torch.empty((4, 1, 128), device=device, dtype=torch.int32)
+    indices[:, 0, :64] = torch.arange(64, device=device, dtype=torch.int32)
+    indices[:, 0, 64:] = torch.arange(s_kv - 64, s_kv, device=device, dtype=torch.int32)
+    out, ml, lse = flaggems_vllm.flash_mla_sparse_fwd(q, kv, indices, 576**-0.5)
+    sel = torch.cat([kv[:64], kv[-64:]], dim=0)
+    compact_idx = (
+        torch.arange(128, device=device, dtype=torch.int32)
+        .view(1, 1, 128)
+        .expand(4, 1, 128)
+        .contiguous()
+    )
+    ref_o, ref_ml, ref_lse = hygon_sparse_fwd_reference(q, sel, compact_idx, 576**-0.5)
+    torch.testing.assert_close(out, ref_o, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(ml, ref_ml, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@_HYGON_ONLY
+@pytest.mark.parametrize(
+    "arch_name,expect_gfx936",
+    [
+        ("gfx936", True),
+        ("gfx936:sramecc+:xnack-", True),
+        ("gfx938", False),
+        ("gfx938:sramecc+:xnack-", False),
+        ("unknown", False),
+    ],
+)
+def test_hygon_flash_mla_sparse_arch_dispatch(monkeypatch, arch_name, expect_gfx936):
+    mod = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._hygon.ops.flashmla_sparse"
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(gcnArchName=arch_name),
+    )
+    called = []
+
+    def fake_gfx936(*args, **kwargs):
+        called.append("gfx936")
+        return ("gfx936",)
+
+    def fake_default(*args, **kwargs):
+        called.append("default")
+        return ("default",)
+
+    monkeypatch.setattr(mod, "_flash_mla_sparse_fwd_gfx936", fake_gfx936)
+    monkeypatch.setattr(mod, "_flash_mla_sparse_fwd_default", fake_default)
+    q = torch.empty((1, 64, 576), device=flaggems_vllm.device, dtype=torch.bfloat16)
+    kv = torch.empty((16, 1, 576), device=flaggems_vllm.device, dtype=torch.bfloat16)
+    idx = torch.zeros((1, 1, 16), device=flaggems_vllm.device, dtype=torch.int32)
+    res = flaggems_vllm.flash_mla_sparse_fwd(q, kv, idx, 576**-0.5)
+    expected = "gfx936" if expect_gfx936 else "default"
+    assert called == [expected] and res == (expected,)
+
+
+@pytest.mark.sparse_flash_attention
+@_HYGON_ONLY
+@pytest.mark.parametrize("version", ["v0", "v1"])
+@torch.inference_mode()
+def test_hygon_sfa_dynamic_batch_topk_zero_recompilation(monkeypatch, version):
+    """Varying batch (requests) and topk (sparse_count) must not recompile SFA."""
+    sfa_mod = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._hygon.ops.sparse_flash_attention"
+    )
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
+
+    def _compiled_kernel_count(jit_fn):
+        if hasattr(jit_fn, "device_caches"):
+            return sum(len(entry[0]) for entry in jit_fn.device_caches.values())
+        if hasattr(jit_fn, "cache"):
+            return sum(len(entry) for entry in jit_fn.cache.values())
+        raise AssertionError("Unable to inspect Triton JITFunction cache")
+
+    def _run_case(qlens, topk):
+        klens = tuple(max(topk + 64, 256) for _ in qlens)
+        inputs = make_contract_inputs(
+            flaggems_vllm.device,
+            dtype=torch.bfloat16,
+            heads=16,
+            num_sparse_blocks=topk,
+            page_size=64,
+            query_layout="TND",
+            kv_layout="PA_BSND",
+            qlens=qlens,
+            klens=klens,
+            mode=3,
+            return_softmax_stats=True,
+        )
+        inputs["scale_value"] = 1.0 / math.sqrt(576)
+        actual = flaggems_vllm.sparse_flash_attention(**inputs)
+        expected = contract_cpu_reference(inputs)
+        for got, ref in zip(actual, expected):
+            torch.testing.assert_close(
+                got.float().cpu(), ref, atol=0.01, rtol=0.01, equal_nan=False
+            )
+
+    # Warm up both small-batch (<=128, split-KV) and large-batch (>128) buckets.
+    _run_case((2, 3), 128)
+    _run_case((1,) * 160, 64)
+
+    partials_before = _compiled_kernel_count(sfa_mod._sfa_attention_partials)
+    merge_before = _compiled_kernel_count(sfa_mod._sfa_merge_partials)
+    assert partials_before > 0 and merge_before > 0
+
+    # Vary requests (1, 3, 7, 17, 165) and topk (96, 192, 256, 320, 512):
+    # zero new Triton kernel compilations may occur.
+    for qlens, topk in [
+        ((4,), 256),
+        ((1, 2, 3), 96),
+        ((1, 2, 1, 2, 1, 1, 2), 320),
+        ((1,) * 17, 512),
+        ((1,) * 165, 192),
+    ]:
+        _run_case(qlens, topk)
+
+    assert _compiled_kernel_count(sfa_mod._sfa_attention_partials) == partials_before
+    assert _compiled_kernel_count(sfa_mod._sfa_merge_partials) == merge_before
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@_HYGON_ONLY
+@torch.inference_mode()
+def test_hygon_sfa_dynamic_shape_zero_recompilation_and_abi_fallback(monkeypatch):
+    device = flaggems_vllm.device
+    native = _hygon_native_module()
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", "v1")
+    monkeypatch.setattr(native, "_FAST_LAUNCH_ENABLED", True)
+    native._NATIVE_CACHE.clear()
+    native._MERGE_CACHE.clear()
+
+    def _compiled_kernel_count(jit_fn):
+        if hasattr(jit_fn, "device_caches"):
+            return sum(len(entry[0]) for entry in jit_fn.device_caches.values())
+        if hasattr(jit_fn, "cache"):
+            return sum(len(entry) for entry in jit_fn.cache.values())
+        raise AssertionError("Unable to inspect Triton JITFunction cache")
+
+    kv = torch.randn(4096, 1, 576, device=device, dtype=torch.bfloat16) * 0.1
+    # Warmup one single-split shape (s_q=128) and one split-KV shape (s_q=4).
+    for s_q, topk in [(128, 256), (4, 1024)]:
+        q = torch.randn(s_q, 64, 576, device=device, dtype=torch.bfloat16) * 0.1
+        idx = torch.randint(0, 4096, (s_q, 1, topk), device=device, dtype=torch.int32)
+        flaggems_vllm.flash_mla_sparse_fwd(q, kv, idx, 576**-0.5)
+    native_compiled_before = _compiled_kernel_count(native._sfa_native_gfx936_kernel)
+    merge_compiled_before = _compiled_kernel_count(native._merge_mla_partials)
+    assert native_compiled_before > 0 and merge_compiled_before > 0
+    native_count_after_warmup = len(native._NATIVE_CACHE)
+    merge_count_after_warmup = len(native._MERGE_CACHE)
+    fast_launch_active = native_count_after_warmup > 0
+    if fast_launch_active:
+        assert native_count_after_warmup == 2
+        assert merge_count_after_warmup == 1
+
+    # Varying s_q, topk, and splits within the same split bucket must not recompile.
+    for s_q, topk in [(96, 512), (160, 1024), (5, 2048), (6, 1536)]:
+        q = torch.randn(s_q, 64, 576, device=device, dtype=torch.bfloat16) * 0.1
+        idx = torch.randint(0, 4096, (s_q, 1, topk), device=device, dtype=torch.int32)
+        flaggems_vllm.flash_mla_sparse_fwd(q, kv, idx, 576**-0.5)
+    assert (
+        _compiled_kernel_count(native._sfa_native_gfx936_kernel)
+        == native_compiled_before
+    )
+    assert _compiled_kernel_count(native._merge_mla_partials) == merge_compiled_before
+    if fast_launch_active:
+        assert len(native._NATIVE_CACHE) == native_count_after_warmup
+        assert len(native._MERGE_CACHE) == merge_count_after_warmup
+
+    # Simulate HIPLauncher ABI mismatch and verify transparent fallback succeeds.
+    q = torch.randn(4, 64, 576, device=device, dtype=torch.bfloat16) * 0.1
+    idx = torch.randint(0, 4096, (4, 1, 256), device=device, dtype=torch.int32)
+    ref_o, ref_ml, ref_lse = hygon_sparse_fwd_reference(q, kv, idx, 576**-0.5)
+
+    def broken_launch(*args, **kwargs):
+        raise TypeError("simulated HIPLauncher ABI drift")
+
+    monkeypatch.setattr(native, "_FAST_LAUNCH_ENABLED", True)
+    if native._NATIVE_CACHE:
+        bad_key = next(iter(native._NATIVE_CACHE))
+        _, coop, scratch_args, func, pmeta, c_args = native._NATIVE_CACHE[bad_key]
+        native._NATIVE_CACHE[bad_key] = (
+            broken_launch,
+            coop,
+            scratch_args,
+            func,
+            pmeta,
+            c_args,
+        )
+    out, ml, lse = flaggems_vllm.flash_mla_sparse_fwd(q, kv, idx, 576**-0.5)
+    torch.testing.assert_close(out, ref_o, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(ml, ref_ml, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)

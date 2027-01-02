@@ -735,6 +735,7 @@ def test_flash_mla_sparse_repeated_launch(d_qk, s_q, monkeypatch):
     first = flaggems_vllm.flash_mla_sparse_fwd(*args)
     if (
         flaggems_vllm.vendor_name == "hygon"
+        and not flashmla_sparse._is_gfx936(q.device)
         and flashmla_sparse._raw_stream is not None
         and flashmla_sparse._replay_allowed()
     ):

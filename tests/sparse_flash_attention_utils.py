@@ -496,3 +496,89 @@ def contract_cpu_reference(inputs):
         softmax_max.reshape(softmax_stats_shape),
         softmax_sum.reshape(softmax_stats_shape),
     )
+
+
+# ---------------------------------------------------------------------------
+# Hygon DCU (vLLM-DAS) shared helpers, shapes, and FP32 reference
+# ---------------------------------------------------------------------------
+
+HYGON_SPARSE_FWD_SHAPES = (
+    # (group, s_q, h_q, d_qk, s_kv, topk, has_sink)
+    ("dsv4_prefill", 4, 64, 512, 66048, 128, True),
+    ("dsv4_prefill", 4, 64, 512, 1114624, 640, True),
+    ("dsv4_prefill", 4, 64, 512, 98816, 8320, True),
+    ("dsv4_prefill", 9, 64, 512, 1114624, 640, True),
+    ("dsv4_prefill", 9, 64, 512, 98816, 8320, True),
+    ("dsv4_prefill", 1028, 64, 512, 66048, 128, True),
+    ("dsv4_prefill", 1028, 64, 512, 1114624, 640, True),
+    ("dsv4_prefill", 1028, 64, 512, 98816, 8320, True),
+    ("dsv4_prefill", 4112, 64, 512, 66048, 128, True),
+    ("dsv4_prefill", 4112, 64, 512, 1114624, 640, True),
+    ("dsv4_prefill", 4112, 64, 512, 98816, 8320, True),
+    ("dsv4_prefill", 16384, 64, 512, 66048, 128, True),
+    ("dsv4_prefill", 16384, 64, 512, 1114624, 640, True),
+    ("dsv4_prefill", 16384, 64, 512, 98816, 8320, True),
+    ("glm52_prefill", 64, 64, 576, 361344, 2048, False),
+    ("glm52_prefill", 449, 64, 576, 361344, 2048, False),
+    ("glm52_prefill", 512, 64, 576, 361344, 2048, False),
+    ("glm52_prefill", 1280, 64, 576, 361344, 2048, False),
+    ("glm52_prefill", 2821, 64, 576, 361344, 2048, False),
+    ("glm52_prefill", 3586, 64, 576, 361344, 2048, False),
+    ("glm52_prefill", 11264, 64, 576, 361344, 2048, False),
+    ("glm52_prefill", 12356, 64, 576, 361344, 2048, False),
+    ("glm52_prefill", 16384, 64, 576, 361344, 2048, False),
+    ("v32_decode_h64", 1, 64, 576, 65536, 2048, False),
+    ("v32_decode_h64", 4, 64, 576, 65536, 2048, False),
+    ("v32_decode_h64", 16, 64, 576, 65536, 2048, False),
+    ("v32_decode_h128", 1, 128, 576, 65536, 2048, False),
+    ("v32_decode_h128", 4, 128, 576, 65536, 2048, False),
+    ("v32_decode_h128", 16, 128, 576, 65536, 2048, False),
+)
+
+
+def make_hygon_indices(s_q, s_kv, topk, device):
+    pos = torch.arange(topk, dtype=torch.int64, device=device)
+    step = 1009 if s_kv % 1009 != 0 else 1013
+    row = torch.arange(s_q, dtype=torch.int64, device=device)[:, None]
+    idx = ((row * 97 + pos[None, :] * step) % s_kv).to(torch.int32)
+    return idx.unsqueeze(1).contiguous()
+
+
+def hygon_sparse_fwd_reference(
+    q, kv, indices, sm_scale, d_v=512, attn_sink=None, topk_length=None
+):
+    s_q, h_q, d_qk = q.shape
+    s_kv = kv.shape[0]
+    topk = indices.shape[-1]
+    idx = indices.clone().squeeze(1)
+    if topk_length is not None:
+        pos = torch.arange(topk, device=idx.device).unsqueeze(0).expand(s_q, topk)
+        idx = idx.masked_fill(pos >= topk_length.unsqueeze(1), -1)
+    invalid = (idx < 0) | (idx >= s_kv)
+    safe = idx.masked_fill(invalid, 0)
+    if s_kv == 0 or topk == 0:
+        out = torch.zeros((s_q, h_q, d_v), dtype=q.dtype, device=q.device)
+        ml = torch.full((s_q, h_q), float("-inf"), dtype=torch.float32, device=q.device)
+        lse = torch.full((s_q, h_q), float("inf"), dtype=torch.float32, device=q.device)
+        return out, ml, lse
+    gkv = kv.index_select(0, safe.flatten()).reshape(s_q, topk, d_qk).float()
+    scores = (q.float() @ gkv.transpose(1, 2)) * sm_scale
+    scores = scores.masked_fill(invalid.unsqueeze(1).expand_as(scores), float("-inf"))
+    ml = scores.max(dim=-1).values
+    orig_lse = torch.logsumexp(scores, dim=-1)
+    if attn_sink is not None:
+        lse_o = torch.logsumexp(
+            torch.stack([orig_lse, attn_sink.broadcast_to(orig_lse.shape)], dim=0),
+            dim=0,
+        )
+    else:
+        lse_o = orig_lse
+    lse_o = torch.where(
+        lse_o == float("-inf"), torch.full_like(lse_o, float("inf")), lse_o
+    )
+    weights = torch.exp(scores - lse_o.unsqueeze(-1))
+    out = (weights @ gkv[..., :d_v]).to(q.dtype)
+    lse_out = torch.where(
+        orig_lse == float("-inf"), torch.full_like(orig_lse, float("inf")), orig_lse
+    )
+    return out, ml, lse_out

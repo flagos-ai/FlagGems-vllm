@@ -12,11 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Matched-input shared-KV device timing; includes gather/attention/combine where used.
+"""Dual-platform performance benchmark for Sparse Flash Attention.
 
-Baseline = installed vLLM-Ascend _C_ascend SFA with value=key (MLA absorb).
-SpeedUp = baseline / candidate. Alternating-order rounds, median, cold L2.
-Host allocations and Python dispatch are not included in this device metric.
+Ascend NPU:
+    Baseline = installed vLLM-Ascend ``_C_ascend.npu_sparse_flash_attention``
+    with value=key (MLA absorb). Alternating-order rounds, median, cold L2.
+Hygon DCU:
+    Baseline = vectorized PyTorch GPU reference for the shared-KV paged MLA
+    ``sparse_flash_attention`` contract (the DTK 26.10 image does not ship a
+    vendor SFA kernel with this signature). Two alternating-order rounds,
+    cold-L2 CUDA event median across paged BF16/FP16 SFA cases.
 """
 
 import math
@@ -50,9 +55,18 @@ _IS_ASCEND = (
     and hasattr(torch, "npu")
     and torch.npu.is_available()
 )
+_IS_HYGON = (
+    flaggems_vllm.vendor_name == "hygon"
+    and torch.cuda.is_available()
+    and torch.version.hip is not None
+)
+_ASCEND_ONLY = pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU")
+_HYGON_ONLY = pytest.mark.skipif(not _IS_HYGON, reason="requires a Hygon DCU")
 pytestmark = [
     pytest.mark.sparse_flash_attention,
-    pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU"),
+    pytest.mark.skipif(
+        not (_IS_ASCEND or _IS_HYGON), reason="requires an Ascend NPU or a Hygon DCU"
+    ),
 ]
 
 
@@ -140,6 +154,9 @@ def _measure(inputs, details, *, rounds=2, target=None):
     emit_record_logger(result.to_json())
 
 
+@pytest.mark.sparse_flash_attention
+@pytest.mark.op_timeout(5400)
+@_ASCEND_ONLY
 @pytest.mark.parametrize(
     "case,mode",
     [
@@ -156,6 +173,8 @@ def test_sparse_flash_attention_perf(case, mode):
     _measure(inputs, dict(valid_kv_length=case[2], index_distribution=mode))
 
 
+@pytest.mark.op_timeout(5400)
+@_ASCEND_ONLY
 @pytest.mark.glm
 @pytest.mark.sparse_flash_attention
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
@@ -196,6 +215,9 @@ _PREFILL_CONTROLS = (
 )
 
 
+@pytest.mark.sparse_flash_attention
+@pytest.mark.op_timeout(5400)
+@_ASCEND_ONLY
 @pytest.mark.parametrize(
     "case",
     PAGED_SFA_CASES + _MASK_CONTROLS + _SPLIT_CONTROLS + _PREFILL_CONTROLS,
@@ -218,3 +240,193 @@ def test_sparse_flash_attention_paged_bf16_perf(case):
         rounds=4,
         target=1.0,
     )
+
+
+# ============================================================================
+# Hygon DCU benchmarks (sparse_flash_attention vs PyTorch GPU reference)
+# ============================================================================
+
+
+def _torch_paged_sfa_gpu_reference(
+    query,
+    key,
+    value,
+    sparse_indices,
+    scale_value,
+    *,
+    block_table,
+    actual_seq_lengths_query,
+    actual_seq_lengths_kv,
+    query_rope,
+    key_rope,
+    sparse_block_size=1,
+    layout_query="TND",
+    layout_kv="PA_BSND",
+    sparse_mode=3,
+    attention_mode=2,
+    return_softmax_lse=False,
+):
+    del value, attention_mode, return_softmax_lse
+    assert layout_query == "TND" and layout_kv == "PA_BSND" and sparse_block_size == 1
+    total_tokens, _, d_main = query.shape
+    batch_size = actual_seq_lengths_query.shape[0]
+    page_size = key.shape[1]
+    q_ends = actual_seq_lengths_query.to(torch.int64)
+    q_starts = torch.zeros_like(q_ends)
+    if batch_size > 1:
+        q_starts[1:] = q_ends[:-1]
+    q_lens = q_ends - q_starts
+    req_ids = torch.repeat_interleave(
+        torch.arange(batch_size, device=query.device), q_lens
+    )
+    pos_in_req = torch.arange(total_tokens, device=query.device) - q_starts[req_ids]
+    kv_lens = actual_seq_lengths_kv.to(torch.int64)[req_ids]
+    ql_per_tok = q_lens[req_ids]
+    if sparse_mode == 3:
+        limit = (kv_lens - ql_per_tok + pos_in_req + 1).clamp(min=0)
+    else:
+        limit = kv_lens
+    idx = sparse_indices[:, 0, :].to(torch.int64)
+    valid = (idx >= 0) & (idx < limit[:, None])
+    safe_idx = idx.clamp(min=0)
+    pages = safe_idx // page_size
+    offs = safe_idx % page_size
+    max_pages = block_table.shape[1]
+    valid = valid & (pages < max_pages)
+    phys_page = block_table[req_ids[:, None], pages.clamp(max=max_pages - 1)].to(
+        torch.int64
+    )
+    valid = valid & (phys_page >= 0)
+    flat_slot = phys_page.clamp(min=0) * page_size + offs
+    gathered_k = key.reshape(-1, d_main)[flat_slot]
+    gathered_kr = key_rope.reshape(-1, query_rope.shape[-1])[flat_slot]
+    scores = (
+        torch.bmm(query.float(), gathered_k.float().transpose(1, 2))
+        + torch.bmm(query_rope.float(), gathered_kr.float().transpose(1, 2))
+    ) * scale_value
+    scores = scores.masked_fill(~valid[:, None, :], float("-inf"))
+    has_any = valid.any(dim=-1, keepdim=True)[:, None, :]
+    scores = torch.where(has_any, scores, torch.zeros_like(scores))
+    probs = torch.softmax(scores, dim=-1)
+    probs = torch.where(has_any, probs, torch.zeros_like(probs))
+    return torch.bmm(probs, gathered_k.float()).to(query.dtype)
+
+
+_HYGON_SFA_BENCH_CASES = (
+    PagedSFACase("prefill_b64_h64_kv4096", 1, 64, 4096, 2048, 64, 42, "full"),
+    PagedSFACase("prefill_b64_h64_kv2048", 1, 64, 2048, 2048, 64, 42, "full"),
+    PagedSFACase("decode_b64_h64_k2048", 64, 1, 4096, 2048, 64, 42, "full"),
+    PagedSFACase("decode_b64_h64_k128", 64, 1, 4096, 128, 64, 42, "window"),
+    PagedSFACase("decode_b16_h32_k512", 16, 1, 4096, 512, 32, 42, "full"),
+    PagedSFACase("decode_b128_h16_k1024", 128, 1, 4096, 1024, 16, 42, "full"),
+    PagedSFACase("prefill_b2_q32_h32_k1024", 2, 32, 4096, 1024, 32, 42, "full"),
+)
+
+
+class HygonSparseFlashAttentionBenchmark:
+    """Paired cold-L2 benchmark for Hygon DCU ``sparse_flash_attention``."""
+
+    def __init__(self, dtype: torch.dtype, device=None):
+        self.dtype = dtype
+        self.device = device or flaggems_vllm.device
+        self.l2_flush = None
+
+    def _bench_ms(self, fn, warmup=4, iters=12):
+        for _ in range(warmup):
+            fn()
+        torch.cuda.synchronize()
+        times = []
+        for _ in range(iters):
+            self.l2_flush.zero_()
+            ev0 = torch.cuda.Event(enable_timing=True)
+            ev1 = torch.cuda.Event(enable_timing=True)
+            ev0.record()
+            fn()
+            ev1.record()
+            torch.cuda.synchronize()
+            times.append(ev0.elapsed_time(ev1))
+        return statistics.median(times)
+
+    def _paired_bench(self, candidate_fn, baseline_fn, warmup, iters):
+        samples = []
+        for rep in range(2):
+            funcs = (
+                (candidate_fn, baseline_fn) if rep == 0 else (baseline_fn, candidate_fn)
+            )
+            pair = [self._bench_ms(fn, warmup=warmup, iters=iters) for fn in funcs]
+            samples.append(pair if rep == 0 else pair[::-1])
+        ours = statistics.median(x[0] for x in samples)
+        ref = statistics.median(x[1] for x in samples)
+        assert math.isfinite(ours) and ours > 0, "invalid candidate timing"
+        assert math.isfinite(ref) and ref > 0, "invalid baseline timing"
+        return ours, ref
+
+    @torch.inference_mode()
+    def run(self):
+        self.l2_flush = torch.empty(
+            64 * 1024 * 1024, dtype=torch.int32, device=self.device
+        )
+        for case in _HYGON_SFA_BENCH_CASES:
+            inputs = make_paged_sfa_inputs(case, self.device)
+            if self.dtype != torch.bfloat16:
+                for key_name in ("query", "key", "query_rope", "key_rope"):
+                    inputs[key_name] = inputs[key_name].to(self.dtype)
+                inputs["value"] = inputs["key"]
+
+            def candidate():
+                return flaggems_vllm.sparse_flash_attention(**inputs)[0]
+
+            def baseline():
+                return _torch_paged_sfa_gpu_reference(**inputs)
+
+            max_err = (candidate().float() - baseline().float()).abs().max().item()
+            assert max_err <= 0.015, f"Accuracy mismatch {max_err}"
+
+            ours_ms, ref_ms = self._paired_bench(
+                candidate, baseline, warmup=4, iters=12
+            )
+            print(
+                f"SFA_HYGON_RESULT case={case.name} dtype={self.dtype} "
+                f"baseline=pytorch_gpu candidate_ms={ours_ms:.4f} "
+                f"baseline_ms={ref_ms:.4f} speedup={ref_ms / ours_ms:.4f} "
+                f"max_err={max_err:.5f}"
+            )
+            metrics = BenchmarkMetrics(
+                shape_detail={
+                    "case": case.name,
+                    "op": "sparse_flash_attention",
+                    "shape": (
+                        case.batch,
+                        case.queries,
+                        case.kv,
+                        case.topk,
+                        case.heads,
+                        512,
+                    ),
+                    "layout_query": inputs["layout_query"],
+                    "layout_kv": inputs["layout_kv"],
+                    "baseline": "pytorch_gpu",
+                },
+                latency_base=ref_ms,
+                latency=ours_ms,
+                speedup=ref_ms / ours_ms,
+            )
+            result = BenchmarkResult(
+                op_name="sparse_flash_attention",
+                dtype=str(self.dtype),
+                mode=BenchMode.KERNEL.value,
+                level=Config.bench_level.value,
+                result=[metrics],
+            )
+            update_result(result.op_name, asdict(result), merge_by_dtype=True)
+            emit_record_logger(result.to_json())
+        torch.cuda.empty_cache()
+
+
+@pytest.mark.op_timeout(5400)
+@_HYGON_ONLY
+@pytest.mark.sparse_flash_attention
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_sparse_flash_attention_hygon_perf(dtype):
+    _check_dtype(dtype)
+    HygonSparseFlashAttentionBenchmark(dtype).run()

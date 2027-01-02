@@ -468,6 +468,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flashmla_sparse.py": [
+        "tests/test_flash_mla_sparse_fwd.py",
+        "tests/test_sparse_flash_attention.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum.py": [
         "tests/test_int8_einsum.py",
     ],
@@ -870,6 +874,10 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/flashmla_sparse.py": [
         "benchmark/test_flash_mla_sparse_fwd.py"
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flashmla_sparse.py": [
+        "benchmark/test_flash_mla_sparse_fwd.py",
+        "benchmark/test_sparse_flash_attention.py",
     ],
     "src/flaggems_vllm/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",

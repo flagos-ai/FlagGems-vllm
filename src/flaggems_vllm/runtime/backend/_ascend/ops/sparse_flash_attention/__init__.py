@@ -611,13 +611,16 @@ def _plan_pipeline(ctx, num_cube, contiguous_kv, shared_layout, row_span):
     cross_query = (
         tokens > num_programs and splits == 1 and tail_rows == 0 and pipe_heads <= 64
     )
+    # Exact row sorting amortizes ascend_sort overhead once concurrent queries
+    # exceed one full vector wave (40 subcores on 20-Cube 910B) and L2/HBM
+    # traffic saturates across waves.
     allow_exact_sort = (
         not cross_query
         and tail_rows == 0
         and shared_layout is None
         and main_rows >= cfg.PIPE_KV_ROWS
         and row_span <= cfg.FP32_EXACT_INT_LIMIT
-        and ctx.num_query_tokens >= 16
+        and ctx.num_query_tokens > num_cube * cfg.VECTOR_SUBCORES_PER_CUBE
     )
     inline_prep = (
         splits == 1

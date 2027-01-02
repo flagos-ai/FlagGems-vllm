@@ -3935,11 +3935,11 @@ ops:
   stages:
   - beta: '0.2'
 - id: sparse_flash_attention
-  description: 'Ascend shared-KV MLA with the vLLM-Ascend SFA interface and tuple
-    outputs. Supports a three-stage TLE Cube/Vector pipeline and a pure Triton
-    implementation. FP16/BF16, BSND/TND and paged caches, block sparsity and
-    right-down causal masking, dimensions 512+64 or 512 with both RoPE tensors
-    omitted. NoPE uses the strided Triton path. Value must alias key.
+  description: 'Shared-KV MLA with the vLLM-Ascend SFA interface and tuple outputs
+    on Ascend NPU and Hygon DCU. Supports TLE-accelerated pipelines/kernels and
+    pure Triton fallbacks. FP16/BF16, BSND/TND and paged caches, block sparsity
+    and right-down causal masking, dimensions 512+64 (or 512 with both RoPE
+    tensors omitted on Ascend NoPE strided Triton path). Value must alias key.
     Forward inference only.'
   for:
   - _C_ascend.npu_sparse_flash_attention
@@ -3948,6 +3948,7 @@ ops:
   - TLE
   - vLLM
   - Ascend
+  - Hygon
   kind:
   - DSA
   stages:
