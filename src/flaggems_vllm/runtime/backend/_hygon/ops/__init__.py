@@ -239,6 +239,14 @@ from flaggems_vllm.runtime.backend._hygon.ops.silu_and_mul_quant import (
 from flaggems_vllm.runtime.backend._hygon.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
     silu_mul_per_token_group_quant_fp8_colmajor,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.sparse_attn_sharedkv import (
+    bf16_sparse_attn_decode,
+    compute_global_topk_ragged_indices_and_indptr,
+    deepseek_v4_sparse_attn_prefill,
+    gather_bf16_k_cache,
+    rocm_sparse_attn_decode,
+    rocm_sparse_attn_prefill,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
@@ -268,6 +276,7 @@ megamoe_fp8_hygon = megamoe_fp8
 
 __all__ = [
     "apply_thinking_budget",
+    "bf16_sparse_attn_decode",
     "build_flashinfer_mixed_sparse_indices",
     "causal_conv1d_fn",
     "causal_conv1d_update",
@@ -279,6 +288,7 @@ __all__ = [
     "compress_norm_rope_store_bf16",
     "compress_norm_rope_store_triton",
     "compress_norm_rope_store_two_stage_triton",
+    "compute_global_topk_ragged_indices_and_indptr",
     "compute_slot_mappings",
     "compute_topk_scores",
     "cooperative_topk",
@@ -286,6 +296,7 @@ __all__ = [
     "create_megagate_context",
     "deep_gemm_fp8_o_proj",
     "deepseek_v4_compressor",
+    "deepseek_v4_sparse_attn_prefill",
     "dsv41_o_proj",
     "flash_mla",
     "flash_mla_sparse_fwd",
@@ -315,6 +326,7 @@ __all__ = [
     "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "gate_sigmoid_mul",
+    "gather_bf16_k_cache",
     "gather_conv_state",
     "gather_kda_state",
     "gdn_w8a16",
@@ -371,6 +383,8 @@ __all__ = [
     "qwen4_hc_inject_combine",
     "qwen4_qsa_mqa_paged_dot",
     "qwen4_store_qsa_kv_rows",
+    "rocm_sparse_attn_decode",
+    "rocm_sparse_attn_prefill",
     "run_kda_projection_overlap",
     "save_partial_states",
     "scaled_int8_quant",

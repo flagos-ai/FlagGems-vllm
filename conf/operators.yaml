@@ -3902,17 +3902,22 @@ ops:
   stages:
   - stable: '2.0'
 - id: sparse_attn_sharedkv
-  description: 'DeepSeekV4 shared-KV sparse attention in three modes: SWA (sliding
-
-    window over the recent original KV), CFA (window plus the contiguous
-
-    compressed KV prefix) and SCFA (window plus the per-query selected
-
-    compressed KV), with graph-safe decode and chunked-prefill entry points.
+  description: 'DeepSeek-V4 shared-KV sparse attention in three modes (SWA, CFA, SCFA):
+    on Ascend aligned with _C_ascend.npu_sparse_attn_sharedkv (TND Q + PA_ND paged
+    shared KV, generalized small-Q decode, staged SWA/CFA prefill with >32K extra
+    pass, and 4-stage fused Ori+SCFA Ascend TLE AIC/AIV pipeline with NPUGraph
+    support); on Hygon DCU aligned with vLLM / vllm-plugin-das (rocm_sparse_attn_decode,
+    bf16_sparse_attn_decode, rocm_sparse_attn_prefill, gather_bf16_k_cache,
+    compute_global_topk_ragged_indices_and_indptr, and fused
+    deepseek_v4_sparse_attn_prefill across Plain BF16/FP16 and Packed FP8 584B
+    UE8M0 paged caches).
 
     '
   for:
-  - None
+  - _C_ascend.npu_sparse_attn_sharedkv
+  - vllm.models.deepseek_v4.amd.rocm.rocm_sparse_attn_decode
+  - vllm.models.deepseek_v4.amd.rocm.rocm_sparse_attn_prefill
+  - vllm_hcu.v1.attention.ops.deepseek_v4_bf16_cache.bf16_sparse_attn_decode
   labels:
   - fused
   - TLE
