@@ -47,8 +47,6 @@ ops:
   description: Hygon two-stage C128 compress_norm_rope_store entry matching the vLLM-DAS signature, exported for the tests and benchmark; pending registration in conf/operators.yaml.
 - id: compressor_prepared
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
-- id: concat_mla_q
-  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: concat_query
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: configure_fused_matmul_reduce_scatter
