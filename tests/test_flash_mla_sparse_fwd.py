@@ -873,3 +873,60 @@ def test_flash_mla_sparse_vendor_export_and_abi():
         out, max_logits, lse = op(q, kv, indices, 512**-0.5)
         assert out.shape == (0, 64, 512) and out.dtype == torch.bfloat16
         assert max_logits.shape == (0, 64) and lse.shape == (0, 64)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX C550 required")
+@pytest.mark.parametrize("rows,topk", [(1008, 128), (1019, 256), (1024, 1152)])
+def test_flash_mla_sparse_fwd_metax_h16_prefill(rows, topk):
+    device = flaggems_vllm.device
+    if "c550" not in torch.cuda.get_device_name(device).lower():
+        pytest.skip("Requires C550")
+    gen = torch.Generator().manual_seed(1042)
+    q = torch.randn((rows, 16, 512), dtype=torch.bfloat16, generator=gen)
+    kv = torch.randn((2048, 1, 512), dtype=torch.bfloat16, generator=gen)
+    ids = torch.randint(kv.shape[0], (rows, 1, topk), dtype=torch.int32, generator=gen)
+    ids[..., 3:28] = -1
+    ids[..., 32] = kv.shape[0]
+    ids[3].fill_(-1)
+    lengths = sink = None
+    if topk != 128:
+        lengths = torch.full((rows,), topk - 3, dtype=torch.int32)
+        lengths[:5] = torch.tensor([0, 1, topk, topk, 17])
+        sink = torch.linspace(-4.0, 4.0, 16)
+        sink[0] = -torch.inf
+        sink[1] = torch.inf
+    scale = 512**-0.5
+    op = flaggems_vllm.flash_mla_sparse_fwd
+    result = op(
+        q.to(device),
+        kv.to(device),
+        ids.to(device),
+        scale,
+        512,
+        None if sink is None else sink.to(device),
+        None if lengths is None else lengths.to(device),
+    )
+    out, maximum, lse = (t.cpu() for t in result)
+    assert out.shape == q.shape and maximum.shape == lse.shape == (rows, 16)
+    # Bound the FP32 reference allocation even for a full 1152-key row.
+    for start in range(0, rows, 32):
+        part = slice(start, start + 32)
+        expected = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+            q[part].size(0),
+            kv.size(0),
+            16,
+            1,
+            512,
+            topk,
+            q[part],
+            kv,
+            ids[part],
+            scale,
+            512,
+            sink,
+            None if lengths is None else lengths[part],
+        )
+        torch.testing.assert_close(out[part], expected[0], atol=0.01, rtol=0.01)
+        torch.testing.assert_close(maximum[part], expected[1], atol=1e-4, rtol=1e-5)
+        torch.testing.assert_close(lse[part], expected[2], atol=1e-4, rtol=1e-5)
