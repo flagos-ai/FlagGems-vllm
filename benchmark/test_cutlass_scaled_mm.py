@@ -272,3 +272,41 @@ class CutlassScaledMMBenchmark(base.Benchmark):
 def test_cutlass_scaled_mm_benchmark():
     bench = CutlassScaledMMBenchmark()
     bench.run()
+
+
+class MetaxProjectionBenchmark(base.Benchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (512, 1536, 8192),
+            (1024, 384, 7168),
+            (1024, 2048, 7168),
+            (1024, 7168, 2048),
+        ]
+        self.shape_desc = "M, K, N"
+
+    def init_user_config(self):
+        super().init_user_config()
+        self.to_bench_metrics = ["latency"]
+
+    def get_input_iter(self, dtype):
+        for m, k, n in self.shapes:
+            a = torch.randint(-128, 128, (m, k), device=self.device, dtype=torch.int8)
+            w = torch.randint(-128, 128, (n, k), device=self.device, dtype=torch.int8)
+            out = torch.empty((m, n), device=self.device, dtype=dtype)
+            sa = torch.rand((m, 1), device=self.device) * 0.01
+            sb = torch.rand((n, 1), device=self.device) * 0.01
+            yield out, a, w.t(), sa, sb
+
+
+@pytest.mark.cutlass_scaled_mm
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX C550 required")
+def test_metax_int8_projection_benchmark():
+    if torch.cuda.get_device_name() != "MetaX C550":
+        pytest.skip("Requires C550")
+    MetaxProjectionBenchmark(
+        op_name="cutlass_scaled_mm",
+        torch_op=None,
+        gems_op=flaggems_vllm.cutlass_scaled_mm,
+        dtypes=[torch.bfloat16],
+        is_inplace=True,
+    ).run()
