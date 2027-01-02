@@ -208,3 +208,58 @@ def test_fp8_fp4_paged_mqa_logits():
         dtypes=[torch.float32],
     )
     bench.run()
+
+
+class MetaxFp8LiveSplits(base.Benchmark):
+    DEFAULT_SHAPE_DESC = "rows, capacity, max_live_tokens"
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (1, 17408, 4097),
+            (14, 17408, 5120),
+            (32, 17408, 5120),
+            (32, 17408, 17408),
+            (32, 67584, 65536),
+        ]
+
+    def get_input_iter(self, dtype):
+        for rows, columns, live in self.shapes:
+            pages = columns // 64
+            q = torch.randn((rows, 1, 32, 128), device=self.device)
+            weights = torch.randn((rows, 32), device=self.device)
+            cache = torch.randn(
+                (pages * 2, 64, 1, 128), device=self.device, dtype=dtype
+            )
+            lengths = torch.full((rows,), live, device=self.device, dtype=torch.int32)
+            lengths[1::2] = live // 3
+            tables = torch.randint(
+                0, pages * 2, (rows, pages), device=self.device, dtype=torch.int32
+            )
+            yield (
+                (q.to(torch.float8_e4m3fn), None),
+                _kv_cache_cast_to_fp8(cache),
+                weights,
+                lengths,
+                tables,
+                None,
+                columns,
+                {"clean_logits": True},
+            )
+
+
+@pytest.mark.fp8_fp4_paged_mqa_logits
+def test_metax_fp8_live_splits():
+    import flaggems_vllm
+
+    if flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available():
+        pytest.skip("MetaX C550 is required")
+    if torch.cuda.get_device_name() != "MetaX C550":
+        pytest.skip("MetaX C550 is required")
+    # Include scheduling and output initialization on both sides. The
+    # existing static-grid FP8 op is also graph safe and reads physical pages.
+    MetaxFp8LiveSplits(
+        op_name="fp8_fp4_paged_mqa_logits",
+        torch_op=flaggems_vllm.paged_mqa_logits,
+        gems_op=flaggems_vllm.fp8_fp4_paged_mqa_logits,
+        dtypes=[torch.bfloat16],
+    ).run()
