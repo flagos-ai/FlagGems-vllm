@@ -1739,6 +1739,53 @@ def test_metax_int8_decode(topk, monkeypatch):
 
 
 @pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="MetaX per-channel INT8")
+def test_metax_int8_paired_w13(monkeypatch):
+    from inspect import getmodule
+
+    if torch.cuda.get_device_name(flaggems_vllm.device) != "MetaX C550":
+        pytest.skip("Requires C550")
+    x, w1, w2, weights, ids, s1, s2 = _make_int8_benchmark_inputs(
+        (1024, 384, 7168, 384, 6)
+    )
+
+    def run():
+        return fused_experts_impl(
+            x,
+            w1,
+            w2,
+            weights,
+            ids,
+            use_int8_w8a8=True,
+            per_channel_quant=True,
+            w1_scale=s1,
+            w2_scale=s2,
+        )
+
+    # Observe the provider selected by the public operator.
+    moe = getmodule(fused_experts_impl)
+    select = moe._try_paired_w13
+    used = []
+
+    def track(*args):
+        selected = select(*args)
+        used.append(selected)
+        return selected
+
+    for clustered in (False, True):
+        if clustered:
+            # Leave partial expert blocks and cross a routing boundary.
+            ids[:-23] = torch.arange(6, device=x.device, dtype=ids.dtype)
+            ids[-23:] = torch.arange(6, 12, device=x.device, dtype=ids.dtype)
+        used.clear()
+        monkeypatch.setattr(moe, "_try_paired_w13", track)
+        result = run()
+        assert any(used)
+        monkeypatch.setattr(moe, "_try_paired_w13", lambda *args: False)
+        torch.testing.assert_close(result, run(), rtol=0, atol=0)
+
+
+@pytest.mark.fused_experts_impl
 @pytest.mark.skipif(vendor_name != "metax", reason="MetaX INT8 row quantization")
 @pytest.mark.parametrize("width", [127, 128, 512, 2048, 4096])
 def test_metax_int8_quantize_rows(width):
