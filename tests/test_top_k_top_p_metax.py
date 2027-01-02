@@ -517,3 +517,47 @@ def test_signed_zero_graph_changed_inputs(shape, bf16_grid, mode):
         assert torch.equal(result.view(torch.int32), expected.view(torch.int32))
         assert torch.equal(logits.view(torch.int32), fresh.view(torch.int32))
     assert torch.equal(before_rng, torch.cuda.get_rng_state())
+
+
+@pytest.mark.parametrize("n", [4095, 4096, 6561, 6761, 8192, 8193])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_top_k_only_radix_threshold(n, dtype):
+    logits = make_logits((5, n))
+    logits[1, :] = -float("inf")
+    logits[1, :3] = 0.0
+    logits[1, 0] = -0.0
+    logits[2] = torch.arange(n, device=logits.device) % 7
+    logits[3, 0] = float("inf")
+    logits[4, :] = -float("inf")
+    k = torch.tensor([n, 2, 25, 1, 31], device=logits.device, dtype=dtype)
+    original = logits.clone()
+    original_k = k.clone()
+    expected = reference(logits.cpu().clone(), k.cpu())
+    actual = flaggems_vllm.top_k_top_p(logits, k=k)
+    assert actual.data_ptr() != logits.data_ptr()
+    assert_exact(actual.cpu(), expected)
+    assert torch.equal(torch.signbit(actual.cpu()[1]), torch.signbit(expected[1]))
+    assert_exact(logits, original)
+    assert torch.equal(k, original_k)
+
+
+def test_top_k_only_radix_graph_changed_k():
+    # Top-k alone at the lower radix boundary, with a unique cutoff for each k.
+    n = 4096
+    logits = torch.arange(n, dtype=torch.float32, device=flaggems_vllm.device)[None, :]
+    original = logits.clone()
+    k = torch.tensor([25], dtype=torch.int32, device=logits.device)
+    flaggems_vllm.top_k_top_p(logits, k=k)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = flaggems_vllm.top_k_top_p(logits, k=k)
+
+    for rank in (1, n, 17):
+        k.fill_(rank)
+        result.fill_(float("nan"))  # A replay must overwrite the output.
+        graph.replay()
+        torch.cuda.synchronize()
+        expected = original.masked_fill(original < n - rank, -float("inf"))
+        assert_exact(result, expected)
+        assert_exact(logits, original)
